@@ -1,0 +1,7 @@
+/*
+!/.gitignore
+!/.github/
+!/scripts/
+!/README.md
+__pycache__/
+*.py[cod]

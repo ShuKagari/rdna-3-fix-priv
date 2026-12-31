@@ -1,0 +1,443 @@
+name: Daily RDNA 3 Builds
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      ports:
+        description: Ports to check/build
+        type: choice
+        default: all
+        options:
+          - all
+          - vodka
+          - tequila
+          - suspect
+      force_rebuild:
+        description: Rebuild even if upstream commit/version was already released
+        type: boolean
+        default: false
+      skip_publish:
+        description: Build and upload workflow artifacts without creating a GitHub Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-rdna3-builds
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  check:
+    name: Check Upstream Updates
+    runs-on: windows-latest
+    timeout-minutes: 10
+    outputs:
+      any_needed: ${{ steps.upstream.outputs.any_needed }}
+      vodka_needed: ${{ steps.upstream.outputs.vodka_needed }}
+      vodka_commit: ${{ steps.upstream.outputs.vodka_commit }}
+      vodka_upstream_key: ${{ steps.upstream.outputs.vodka_upstream_key }}
+      vodka_version: ${{ steps.upstream.outputs.vodka_version }}
+      vodka_official_tag: ${{ steps.upstream.outputs.vodka_official_tag }}
+      vodka_official_url: ${{ steps.upstream.outputs.vodka_official_url }}
+      vodka_release_tag: ${{ steps.upstream.outputs.vodka_release_tag }}
+      tequila_needed: ${{ steps.upstream.outputs.tequila_needed }}
+      tequila_commit: ${{ steps.upstream.outputs.tequila_commit }}
+      tequila_upstream_key: ${{ steps.upstream.outputs.tequila_upstream_key }}
+      tequila_version: ${{ steps.upstream.outputs.tequila_version }}
+      tequila_official_tag: ${{ steps.upstream.outputs.tequila_official_tag }}
+      tequila_official_url: ${{ steps.upstream.outputs.tequila_official_url }}
+      tequila_release_tag: ${{ steps.upstream.outputs.tequila_release_tag }}
+      suspect_needed: ${{ steps.upstream.outputs.suspect_needed }}
+      suspect_commit: ${{ steps.upstream.outputs.suspect_commit }}
+      suspect_upstream_key: ${{ steps.upstream.outputs.suspect_upstream_key }}
+      suspect_version: ${{ steps.upstream.outputs.suspect_version }}
+      suspect_official_tag: ${{ steps.upstream.outputs.suspect_official_tag }}
+      suspect_official_url: ${{ steps.upstream.outputs.suspect_official_url }}
+      suspect_launcher_url: ${{ steps.upstream.outputs.suspect_launcher_url }}
+      suspect_source_name: ${{ steps.upstream.outputs.suspect_source_name }}
+      suspect_release_tag: ${{ steps.upstream.outputs.suspect_release_tag }}
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check upstream releases and commits
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PORTS: ${{ inputs.ports || 'all' }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $jsonFile = Join-Path $env:RUNNER_TEMP 'upstream-check.json'
+          python scripts/check_upstream.py `
+            --ports $env:PORTS `
+            --force-rebuild $env:FORCE_REBUILD `
+            --repo $env:GITHUB_REPOSITORY `
+            --github-output $env:GITHUB_OUTPUT `
+            --json | Set-Content -LiteralPath $jsonFile -Encoding UTF8
+
+          $data = Get-Content -Raw -LiteralPath $jsonFile | ConvertFrom-Json
+          $lines = @(
+            '## Upstream Check Summary',
+            '',
+            '| Port | Needed | Release Tag | Official Tag | Upstream Key | Reason |',
+            '| --- | --- | --- | --- | --- | --- |'
+          )
+          foreach ($port in @('vodka', 'tequila', 'suspect')) {
+            $p = $data.ports.$port
+            $lines += "| $port | $($p.needed) | ``$($p.release_tag)`` | ``$($p.official_tag)`` | ``$($p.upstream_key)`` | $($p.reason) |"
+          }
+          $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          Get-Content -LiteralPath $jsonFile
+
+  build-vodka:
+    name: Build Vodka Continued
+    needs: check
+    if: needs.check.outputs.vodka_needed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: vodka-cargo-${{ runner.os }}-${{ needs.check.outputs.vodka_commit }}
+          restore-keys: |
+            vodka-cargo-${{ runner.os }}-
+
+      - name: Build and package Vodka Continued
+        env:
+          VODKA_COMMIT: ${{ needs.check.outputs.vodka_commit }}
+          VODKA_OFFICIAL_TAG: ${{ needs.check.outputs.vodka_official_tag }}
+          VODKA_OFFICIAL_URL: ${{ needs.check.outputs.vodka_official_url }}
+          VODKA_VERSION: ${{ needs.check.outputs.vodka_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'vodka-build'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'dist\vodka'
+          $summary = Join-Path $env:RUNNER_TEMP 'vodka-patches.json'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-vodka.ps1 `
+            -Commit $env:VODKA_COMMIT `
+            -OfficialTag $env:VODKA_OFFICIAL_TAG `
+            -OfficialZipUrl $env:VODKA_OFFICIAL_URL `
+            -Version $env:VODKA_VERSION `
+            -WorkDir $work `
+            -OutDir $out `
+            -PatchSummaryOut $summary
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-continued-win64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/vodka/vodka-continued-win64.zip
+            dist/vodka/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.skip_publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.vodka_release_tag }}
+          UPSTREAM_KEY: ${{ needs.check.outputs.vodka_upstream_key }}
+          OFFICIAL_TAG: ${{ needs.check.outputs.vodka_official_tag }}
+          VERSION: ${{ needs.check.outputs.vodka_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'dist\vodka\vodka-continued-win64.zip'
+          $sums = 'dist\vodka\SHA256SUMS.txt'
+          $patchJson = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'vodka-patches.json') | ConvertFrom-Json
+          $state = @{
+            port = 'vodka'
+            upstream_key = $env:UPSTREAM_KEY
+            official_tag = $env:OFFICIAL_TAG
+            version = $env:VERSION
+            release_tag = $env:RELEASE_TAG
+          } | ConvertTo-Json -Compress
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'vodka-release-notes.md'
+          $notes = @(
+            "Automated RDNA 3 build of **Vodka Continued $env:VERSION** (upstream ``main`` @ ``$env:UPSTREAM_KEY``).",
+            "",
+            "- Official launcher bundled: ``vodka-continued-launcher.exe`` (from ``$env:OFFICIAL_TAG``)",
+            "- PR #798 (``LARP_REZ_DEPTH``): $($patchJson.pr_798_rez_depth)",
+            "- PR #799 (``LARP_PLAIN_RASTER_CABLES``): $($patchJson.pr_799_plain_raster_cables)",
+            "- Built with ``scripts/fetch-ffx.ps1`` and ``SHA256SUMS.txt``.",
+            "",
+            "<!-- upstream-state: $state -->"
+          ) -join "`n"
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
+
+          $title = "Vodka Continued $env:VERSION ($($env:UPSTREAM_KEY.Substring(0, 7))) [RDNA 3]"
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:RELEASE_TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG $zip $sums --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            gh release edit $env:RELEASE_TAG --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          } else {
+            gh release create $env:RELEASE_TAG $zip $sums --target $env:GITHUB_SHA --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+  build-tequila:
+    name: Build Tequila
+    needs: check
+    if: needs.check.outputs.tequila_needed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache DirectX 12 Agility SDK 1.620.2
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\agility-1.620.2
+          key: agility-sdk-1.620.2
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: tequila-cargo-${{ runner.os }}-${{ needs.check.outputs.tequila_commit }}
+          restore-keys: |
+            tequila-cargo-${{ runner.os }}-
+
+      - name: Build and package Tequila
+        env:
+          TEQUILA_COMMIT: ${{ needs.check.outputs.tequila_commit }}
+          TEQUILA_OFFICIAL_TAG: ${{ needs.check.outputs.tequila_official_tag }}
+          TEQUILA_OFFICIAL_URL: ${{ needs.check.outputs.tequila_official_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $agility = Join-Path $env:RUNNER_TEMP 'agility-1.620.2'
+          $work = Join-Path $env:RUNNER_TEMP 'tequila-build'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'dist\tequila'
+          $summary = Join-Path $env:RUNNER_TEMP 'tequila-patches.json'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-tequila.ps1 `
+            -Commit $env:TEQUILA_COMMIT `
+            -OfficialTag $env:TEQUILA_OFFICIAL_TAG `
+            -OfficialZipUrl $env:TEQUILA_OFFICIAL_URL `
+            -AgilityDir $agility `
+            -WorkDir $work `
+            -OutDir $out `
+            -PatchSummaryOut $summary
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tequila-win64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/tequila/tequila-win64.zip
+            dist/tequila/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.skip_publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.tequila_release_tag }}
+          UPSTREAM_KEY: ${{ needs.check.outputs.tequila_upstream_key }}
+          OFFICIAL_TAG: ${{ needs.check.outputs.tequila_official_tag }}
+          VERSION: ${{ needs.check.outputs.tequila_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'dist\tequila\tequila-win64.zip'
+          $sums = 'dist\tequila\SHA256SUMS.txt'
+          $patchJson = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'tequila-patches.json') | ConvertFrom-Json
+          $state = @{
+            port = 'tequila'
+            upstream_key = $env:UPSTREAM_KEY
+            official_tag = $env:OFFICIAL_TAG
+            version = $env:VERSION
+            release_tag = $env:RELEASE_TAG
+          } | ConvertTo-Json -Compress
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'tequila-release-notes.md'
+          $notes = @(
+            "Automated RDNA 3 build of **Tequila $env:OFFICIAL_TAG** (upstream ``main`` @ ``$env:UPSTREAM_KEY``).",
+            "",
+            "- Official launcher bundled: ``tequila-launcher.exe`` (from ``$env:OFFICIAL_TAG``)",
+            "- ``emit/mod.rs`` (``LARP_REZ_DEPTH`` in ``LATER_SWITCHES``): $($patchJson.shader_emit_mod_later_switches)",
+            "- ``emit/lower.rs`` (``OWN_DEPTH`` / ``export_own_depth``): $($patchJson.shader_emit_lower_rez_depth)",
+            "- ``tequila-pc/render/pipelines.rs`` (``plain_raster_cables``): $($patchJson.native_pipelines_plain_raster_cables)",
+            "- ``larp-gpu/pipeline/host.rs`` (``plain_raster``): $($patchJson.classic_host_pipeline_plain_raster)",
+            "- Built with Agility SDK 1.620.2 ``D3D12Core.dll`` and ``SHA256SUMS.txt``.",
+            "",
+            "<!-- upstream-state: $state -->"
+          ) -join "`n"
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
+
+          $title = "Tequila $env:OFFICIAL_TAG ($($env:UPSTREAM_KEY.Substring(0, 7))) [RDNA 3]"
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:RELEASE_TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG $zip $sums --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            gh release edit $env:RELEASE_TAG --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          } else {
+            gh release create $env:RELEASE_TAG $zip $sums --target $env:GITHUB_SHA --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+  build-suspect:
+    name: Build Suspect Native
+    needs: check
+    if: needs.check.outputs.suspect_needed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache DirectX 12 Agility SDK 1.620.2
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\agility-1.620.2
+          key: agility-sdk-1.620.2
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: suspect-cargo-${{ runner.os }}-${{ needs.check.outputs.suspect_version }}
+          restore-keys: |
+            suspect-cargo-${{ runner.os }}-
+
+      - name: Build and package Suspect Native
+        env:
+          SUSPECT_OFFICIAL_TAG: ${{ needs.check.outputs.suspect_official_tag }}
+          SUSPECT_VERSION: ${{ needs.check.outputs.suspect_version }}
+          SUSPECT_SOURCE_URL: ${{ needs.check.outputs.suspect_official_url }}
+          SUSPECT_LAUNCHER_URL: ${{ needs.check.outputs.suspect_launcher_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $agility = Join-Path $env:RUNNER_TEMP 'agility-1.620.2'
+          $work = Join-Path $env:RUNNER_TEMP 'suspect-build'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'dist\suspect'
+          $summary = Join-Path $env:RUNNER_TEMP 'suspect-patches.json'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-suspect.ps1 `
+            -OfficialTag $env:SUSPECT_OFFICIAL_TAG `
+            -NativeVersion $env:SUSPECT_VERSION `
+            -SourceZipUrl $env:SUSPECT_SOURCE_URL `
+            -LauncherUrl $env:SUSPECT_LAUNCHER_URL `
+            -AgilityDir $agility `
+            -WorkDir $work `
+            -OutDir $out `
+            -PatchSummaryOut $summary
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: suspect-native-win64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/suspect/suspect-native-win64.zip
+            dist/suspect/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.skip_publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.suspect_release_tag }}
+          UPSTREAM_KEY: ${{ needs.check.outputs.suspect_upstream_key }}
+          OFFICIAL_TAG: ${{ needs.check.outputs.suspect_official_tag }}
+          VERSION: ${{ needs.check.outputs.suspect_version }}
+          SOURCE_NAME: ${{ needs.check.outputs.suspect_source_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'dist\suspect\suspect-native-win64.zip'
+          $sums = 'dist\suspect\SHA256SUMS.txt'
+          $patchJson = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'suspect-patches.json') | ConvertFrom-Json
+          $state = @{
+            port = 'suspect'
+            upstream_key = $env:UPSTREAM_KEY
+            official_tag = $env:OFFICIAL_TAG
+            version = $env:VERSION
+            source_name = $env:SOURCE_NAME
+            release_tag = $env:RELEASE_TAG
+          } | ConvertTo-Json -Compress
+
+          $notesFile = Join-Path $env:RUNNER_TEMP 'suspect-release-notes.md'
+          $notes = @(
+            "Automated RDNA 3 build of **Suspect Native $env:VERSION** (upstream release ``$env:OFFICIAL_TAG``, source ``$env:SOURCE_NAME``).",
+            "",
+            "- Official launcher bundled: ``Suspect-Launcher.exe`` (from ``$env:OFFICIAL_TAG``)",
+            "- ``suspect-shader/emit/lower.rs`` (``SUSPECT_NATIVE_REZ_DEPTH`` / ``LARP_REZ_DEPTH``): $($patchJson.shader_emit_lower_rez_depth)",
+            "- ``suspect-pc/render/pipelines.rs`` (``SUSPECT_NATIVE_PLAIN_RASTER_CABLES`` / ``LARP_PLAIN_RASTER_CABLES``): $($patchJson.native_pipelines_plain_raster_cables)",
+            "- Built with Agility SDK 1.620.2 ``D3D12Core.dll`` and ``SHA256SUMS.txt``.",
+            "",
+            "<!-- upstream-state: $state -->"
+          ) -join "`n"
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
+
+          $title = "Suspect Native $env:VERSION ($env:OFFICIAL_TAG) [RDNA 3]"
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:RELEASE_TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG $zip $sums --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+            gh release edit $env:RELEASE_TAG --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+          } else {
+            gh release create $env:RELEASE_TAG $zip $sums --target $env:GITHUB_SHA --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
