@@ -2,7 +2,8 @@
 """Apply the two RDNA 3 hang fixes to Suspect Native idempotently.
 
 1. SUSPECT_NATIVE_REZ_DEPTH / LARP_REZ_DEPTH in crates/suspect-shader/src/emit/lower.rs
-   (default matches!(super::radeon(), Some(super::Radeon::Later)), OWN_DEPTH = [0xa565_0efa_ef27_41c6]).
+   (default matches!(super::radeon(), Some(super::Radeon::Later)), OWN_DEPTH = [0xa565_0efa_ef27_41c6])
+   plus registering both switches in crates/suspect-shader/src/lib.rs SWITCHES.
 2. SUSPECT_NATIVE_PLAIN_RASTER_CABLES / LARP_PLAIN_RASTER_CABLES in
    native/crates/suspect-pc/src/render/pipelines.rs for mesh 0x38ad_582f_523f_d7cf.
 """
@@ -47,6 +48,42 @@ def find_block_end(text: str, start_idx: int) -> int:
                 return i + 1
         i += 1
     raise RuntimeError(f"Unclosed brace starting at index {brace}")
+
+
+def patch_shader_switches(source_root: Path) -> str:
+    path = source_root / "crates/suspect-shader/src/lib.rs"
+    text = read_file(path)
+
+    if '"SUSPECT_NATIVE_REZ_DEPTH"' in text:
+        print("Suspect suspect-shader/src/lib.rs: SUSPECT_NATIVE_REZ_DEPTH already in SWITCHES; skipping.")
+        return "skipped (already upstream)"
+
+    match = re.search(
+        r"(pub const SWITCHES:\s*&\[&str\]\s*=\s*&\[.*?)(^[ \t]*\];)",
+        text,
+        re.DOTALL | re.MULTILINE,
+    )
+    if not match:
+        raise RuntimeError("Could not locate pub const SWITCHES in crates/suspect-shader/src/lib.rs")
+
+    block = match.group(1)
+    closing = match.group(2)
+    indent = "    "
+    entry_match = re.search(r'^([ \t]+)"SUSPECT_NATIVE_[^"]+",', block, re.MULTILINE)
+    if entry_match:
+        indent = entry_match.group(1)
+
+    additions: list[str] = []
+    if '"LARP_REZ_DEPTH"' not in block:
+        additions.append(f'{indent}"LARP_REZ_DEPTH",\n')
+    additions.append(f'{indent}"SUSPECT_NATIVE_REZ_DEPTH",\n')
+
+    if not block.endswith("\n"):
+        block += "\n"
+    new_text = text[: match.start()] + block + "".join(additions) + closing + text[match.end() :]
+    write_file(path, new_text)
+    print("Suspect crates/suspect-shader/src/lib.rs: registered REZ_DEPTH switches in SWITCHES.")
+    return "applied"
 
 
 def patch_shader_lower(source_root: Path) -> str:
@@ -203,6 +240,56 @@ pub(super) fn rez_depth(io: &StageIo, outputs: &[SigElement], hash: u64) -> bool
         "Lower::export end",
     )
 
+    unit_test = """
+#[cfg(test)]
+mod rez_depth_patch_tests {
+    #[test]
+    fn only_killing_color_programs_with_re_z_export_their_own_depth() {
+        let output = |kind| super::SigElement {
+            name: "x".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let asks = |db_shader_control, kinds: &[u8]| {
+            let io = super::StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control,
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            };
+            super::rez_depth(&io, &kinds.iter().map(|&k| output(k)).collect::<Vec<_>>(), 0)
+        };
+        assert!(asks(0x70, &[16])); // EARLY_Z_THEN_RE_Z, kills
+        assert!(asks(0x60, &[16])); // RE_Z, kills
+        assert!(!asks(0x50, &[16])); // EARLY_Z_THEN_LATE_Z
+        assert!(!asks(0x30, &[16])); // no kill
+        assert!(!asks(0x1070, &[16])); // DEPTH_BEFORE_SHADER
+        assert!(!asks(0x71, &[16, 17])); // depth output already
+        assert!(!asks(0x70, &[16, 14])); // coverage mask
+        assert!(!asks(0x70, &[])); // no color
+        assert!(!super::rez_depth(&super::StageIo::None, &[output(16)], super::OWN_DEPTH[0]));
+        let io = |db_shader_control| super::StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        assert!(super::rez_depth(&io(0x50), &[output(16)], super::OWN_DEPTH[0]));
+        assert!(!super::rez_depth(&io(0x10), &[output(16)], super::OWN_DEPTH[0]));
+    }
+}
+"""
+    text = text.rstrip("\n") + "\n" + unit_test
+
     write_file(path, text)
     print("Suspect crates/suspect-shader/src/emit/lower.rs: applied SUSPECT_NATIVE_REZ_DEPTH / export_own_depth.")
     return "applied"
@@ -310,8 +397,10 @@ fn plain_raster_cables(mesh: Option<u64>) -> bool {
 
 
 def verify(source_root: Path) -> None:
+    lib_rs = read_file(source_root / "crates/suspect-shader/src/lib.rs")
     lower_rs = read_file(source_root / "crates/suspect-shader/src/emit/lower.rs")
     pipes_rs = read_file(source_root / "native/crates/suspect-pc/src/render/pipelines.rs")
+    assert "SUSPECT_NATIVE_REZ_DEPTH" in lib_rs, "Missing SUSPECT_NATIVE_REZ_DEPTH in suspect-shader/src/lib.rs"
     for tok in ("SUSPECT_NATIVE_REZ_DEPTH", "LARP_REZ_DEPTH", "0xa565_0efa_ef27_41c6", "export_own_depth"):
         assert tok in lower_rs, f"Missing {tok} in suspect-shader emit/lower.rs"
     for tok in ("SUSPECT_NATIVE_PLAIN_RASTER_CABLES", "LARP_PLAIN_RASTER_CABLES", "0x38ad_582f_523f_d7cf"):
@@ -329,6 +418,7 @@ def main() -> int:
         raise RuntimeError(f"{source_root} does not look like a Suspect Native source tree")
 
     summary = {
+        "shader_lib_switches": patch_shader_switches(source_root),
         "shader_emit_lower_rez_depth": patch_shader_lower(source_root),
         "native_pipelines_plain_raster_cables": patch_native_pipelines(source_root),
     }

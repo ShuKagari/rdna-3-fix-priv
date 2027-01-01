@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: daily-rdna3-builds
@@ -37,16 +38,24 @@ defaults:
 jobs:
   check:
     name: Check Upstream Updates
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     outputs:
       any_needed: ${{ steps.upstream.outputs.any_needed }}
+      had_errors: ${{ steps.upstream.outputs.had_errors }}
+      check_errors: ${{ steps.upstream.outputs.check_errors }}
       vodka_needed: ${{ steps.upstream.outputs.vodka_needed }}
       vodka_commit: ${{ steps.upstream.outputs.vodka_commit }}
       vodka_upstream_key: ${{ steps.upstream.outputs.vodka_upstream_key }}
+      vodka_pr798_sha: ${{ steps.upstream.outputs.vodka_pr798_sha }}
+      vodka_pr799_sha: ${{ steps.upstream.outputs.vodka_pr799_sha }}
       vodka_version: ${{ steps.upstream.outputs.vodka_version }}
       vodka_official_tag: ${{ steps.upstream.outputs.vodka_official_tag }}
       vodka_official_url: ${{ steps.upstream.outputs.vodka_official_url }}
+      vodka_sums_url: ${{ steps.upstream.outputs.vodka_sums_url }}
       vodka_release_tag: ${{ steps.upstream.outputs.vodka_release_tag }}
       tequila_needed: ${{ steps.upstream.outputs.tequila_needed }}
       tequila_commit: ${{ steps.upstream.outputs.tequila_commit }}
@@ -54,6 +63,7 @@ jobs:
       tequila_version: ${{ steps.upstream.outputs.tequila_version }}
       tequila_official_tag: ${{ steps.upstream.outputs.tequila_official_tag }}
       tequila_official_url: ${{ steps.upstream.outputs.tequila_official_url }}
+      tequila_sums_url: ${{ steps.upstream.outputs.tequila_sums_url }}
       tequila_release_tag: ${{ steps.upstream.outputs.tequila_release_tag }}
       suspect_needed: ${{ steps.upstream.outputs.suspect_needed }}
       suspect_commit: ${{ steps.upstream.outputs.suspect_commit }}
@@ -61,6 +71,7 @@ jobs:
       suspect_version: ${{ steps.upstream.outputs.suspect_version }}
       suspect_official_tag: ${{ steps.upstream.outputs.suspect_official_tag }}
       suspect_official_url: ${{ steps.upstream.outputs.suspect_official_url }}
+      suspect_sums_url: ${{ steps.upstream.outputs.suspect_sums_url }}
       suspect_launcher_url: ${{ steps.upstream.outputs.suspect_launcher_url }}
       suspect_source_name: ${{ steps.upstream.outputs.suspect_source_name }}
       suspect_release_tag: ${{ steps.upstream.outputs.suspect_release_tag }}
@@ -80,28 +91,13 @@ jobs:
           PORTS: ${{ inputs.ports || 'all' }}
           FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $jsonFile = Join-Path $env:RUNNER_TEMP 'upstream-check.json'
-          python scripts/check_upstream.py `
-            --ports $env:PORTS `
-            --force-rebuild $env:FORCE_REBUILD `
-            --repo $env:GITHUB_REPOSITORY `
-            --github-output $env:GITHUB_OUTPUT `
-            --json | Set-Content -LiteralPath $jsonFile -Encoding UTF8
-
-          $data = Get-Content -Raw -LiteralPath $jsonFile | ConvertFrom-Json
-          $lines = @(
-            '## Upstream Check Summary',
-            '',
-            '| Port | Needed | Release Tag | Official Tag | Upstream Key | Reason |',
-            '| --- | --- | --- | --- | --- | --- |'
-          )
-          foreach ($port in @('vodka', 'tequila', 'suspect')) {
-            $p = $data.ports.$port
-            $lines += "| $port | $($p.needed) | ``$($p.release_tag)`` | ``$($p.official_tag)`` | ``$($p.upstream_key)`` | $($p.reason) |"
-          }
-          $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
-          Get-Content -LiteralPath $jsonFile
+          python3 scripts/check_upstream.py \
+            --ports "$PORTS" \
+            --force-rebuild "$FORCE_REBUILD" \
+            --repo "$GITHUB_REPOSITORY" \
+            --github-output "$GITHUB_OUTPUT" \
+            --step-summary "$GITHUB_STEP_SUMMARY" \
+            --json
 
   build-vodka:
     name: Build Vodka Continued
@@ -118,6 +114,17 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache sccache compiler artifacts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: vodka-sccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            vodka-sccache-${{ runner.os }}-
+
       - name: Cache Cargo registry and git dependencies
         uses: actions/cache@v4
         with:
@@ -129,25 +136,47 @@ jobs:
           restore-keys: |
             vodka-cargo-${{ runner.os }}-
 
+      - name: Cache FidelityFX SDK v2.4.0 files
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffx-v2.4.0
+          key: vodka-ffx-v2.4.0
+
       - name: Build and package Vodka Continued
         env:
           VODKA_COMMIT: ${{ needs.check.outputs.vodka_commit }}
           VODKA_OFFICIAL_TAG: ${{ needs.check.outputs.vodka_official_tag }}
           VODKA_OFFICIAL_URL: ${{ needs.check.outputs.vodka_official_url }}
+          VODKA_SUMS_URL: ${{ needs.check.outputs.vodka_sums_url }}
           VODKA_VERSION: ${{ needs.check.outputs.vodka_version }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ runner.temp }}\sccache
+          SCCACHE_CACHE_SIZE: 2G
         run: |
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:RUNNER_TEMP 'vodka-build'
+          $ffx = Join-Path $env:RUNNER_TEMP 'ffx-v2.4.0'
           $out = Join-Path $env:GITHUB_WORKSPACE 'dist\vodka'
           $summary = Join-Path $env:RUNNER_TEMP 'vodka-patches.json'
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-vodka.ps1 `
             -Commit $env:VODKA_COMMIT `
             -OfficialTag $env:VODKA_OFFICIAL_TAG `
             -OfficialZipUrl $env:VODKA_OFFICIAL_URL `
+            -UpstreamSumsUrl $env:VODKA_SUMS_URL `
+            -FfxDir $ffx `
             -Version $env:VODKA_VERSION `
             -WorkDir $work `
             -OutDir $out `
             -PatchSummaryOut $summary
+
+      - name: Show sccache stats and stop server
+        if: always()
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}\sccache
+        run: |
+          $ErrorActionPreference = 'Continue'
+          sccache --show-stats
+          sccache --stop-server
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -165,6 +194,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.check.outputs.vodka_release_tag }}
           UPSTREAM_KEY: ${{ needs.check.outputs.vodka_upstream_key }}
+          COMMIT_SHA: ${{ needs.check.outputs.vodka_commit }}
+          PR798_SHA: ${{ needs.check.outputs.vodka_pr798_sha }}
+          PR799_SHA: ${{ needs.check.outputs.vodka_pr799_sha }}
           OFFICIAL_TAG: ${{ needs.check.outputs.vodka_official_tag }}
           VERSION: ${{ needs.check.outputs.vodka_version }}
         run: |
@@ -175,6 +207,9 @@ jobs:
           $state = @{
             port = 'vodka'
             upstream_key = $env:UPSTREAM_KEY
+            commit = $env:COMMIT_SHA
+            pr798_sha = $env:PR798_SHA
+            pr799_sha = $env:PR799_SHA
             official_tag = $env:OFFICIAL_TAG
             version = $env:VERSION
             release_tag = $env:RELEASE_TAG
@@ -182,18 +217,18 @@ jobs:
 
           $notesFile = Join-Path $env:RUNNER_TEMP 'vodka-release-notes.md'
           $notes = @(
-            "Automated RDNA 3 build of **Vodka Continued $env:VERSION** (upstream ``main`` @ ``$env:UPSTREAM_KEY``).",
+            "Automated RDNA 3 build of **Vodka Continued $env:VERSION** (upstream ``main`` @ ``$env:COMMIT_SHA``).",
             "",
             "- Official launcher bundled: ``vodka-continued-launcher.exe`` (from ``$env:OFFICIAL_TAG``)",
-            "- PR #798 (``LARP_REZ_DEPTH``): $($patchJson.pr_798_rez_depth)",
-            "- PR #799 (``LARP_PLAIN_RASTER_CABLES``): $($patchJson.pr_799_plain_raster_cables)",
-            "- Built with ``scripts/fetch-ffx.ps1`` and ``SHA256SUMS.txt``.",
+            "- PR #798 (``LARP_REZ_DEPTH``, ``$env:PR798_SHA``): $($patchJson.pr_798_rez_depth)",
+            "- PR #799 (``LARP_PLAIN_RASTER_CABLES``, ``$env:PR799_SHA``): $($patchJson.pr_799_plain_raster_cables)",
+            "- Verified upstream ``SHA256SUMS.txt``, ran post-patch shader unit tests, built with ``scripts/fetch-ffx.ps1`` and ``SHA256SUMS.txt``.",
             "",
             "<!-- upstream-state: $state -->"
           ) -join "`n"
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
 
-          $title = "Vodka Continued $env:VERSION ($($env:UPSTREAM_KEY.Substring(0, 7))) [RDNA 3]"
+          $title = "Vodka Continued $env:VERSION ($($env:COMMIT_SHA.Substring(0, 7))) [RDNA 3]"
           $prevPref = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
           gh release view $env:RELEASE_TAG *> $null
@@ -225,6 +260,17 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache sccache compiler artifacts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: tequila-sccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            tequila-sccache-${{ runner.os }}-
+
       - name: Cache DirectX 12 Agility SDK 1.620.2
         uses: actions/cache@v4
         with:
@@ -247,6 +293,10 @@ jobs:
           TEQUILA_COMMIT: ${{ needs.check.outputs.tequila_commit }}
           TEQUILA_OFFICIAL_TAG: ${{ needs.check.outputs.tequila_official_tag }}
           TEQUILA_OFFICIAL_URL: ${{ needs.check.outputs.tequila_official_url }}
+          TEQUILA_SUMS_URL: ${{ needs.check.outputs.tequila_sums_url }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ runner.temp }}\sccache
+          SCCACHE_CACHE_SIZE: 2G
         run: |
           $ErrorActionPreference = 'Stop'
           $agility = Join-Path $env:RUNNER_TEMP 'agility-1.620.2'
@@ -257,10 +307,20 @@ jobs:
             -Commit $env:TEQUILA_COMMIT `
             -OfficialTag $env:TEQUILA_OFFICIAL_TAG `
             -OfficialZipUrl $env:TEQUILA_OFFICIAL_URL `
+            -UpstreamSumsUrl $env:TEQUILA_SUMS_URL `
             -AgilityDir $agility `
             -WorkDir $work `
             -OutDir $out `
             -PatchSummaryOut $summary
+
+      - name: Show sccache stats and stop server
+        if: always()
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}\sccache
+        run: |
+          $ErrorActionPreference = 'Continue'
+          sccache --show-stats
+          sccache --stop-server
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -298,11 +358,11 @@ jobs:
             "Automated RDNA 3 build of **Tequila $env:OFFICIAL_TAG** (upstream ``main`` @ ``$env:UPSTREAM_KEY``).",
             "",
             "- Official launcher bundled: ``tequila-launcher.exe`` (from ``$env:OFFICIAL_TAG``)",
-            "- ``emit/mod.rs`` (``LARP_REZ_DEPTH`` in ``LATER_SWITCHES``): $($patchJson.shader_emit_mod_later_switches)",
+            "- ``emit/mod.rs`` (``LARP_REZ_DEPTH`` / explicit ``rdna3`` PCI IDs): $($patchJson.shader_emit_mod_later_switches)",
             "- ``emit/lower.rs`` (``OWN_DEPTH`` / ``export_own_depth``): $($patchJson.shader_emit_lower_rez_depth)",
             "- ``tequila-pc/render/pipelines.rs`` (``plain_raster_cables``): $($patchJson.native_pipelines_plain_raster_cables)",
             "- ``larp-gpu/pipeline/host.rs`` (``plain_raster``): $($patchJson.classic_host_pipeline_plain_raster)",
-            "- Built with Agility SDK 1.620.2 ``D3D12Core.dll`` and ``SHA256SUMS.txt``.",
+            "- Verified upstream ``SHA256SUMS.txt``, ran post-patch shader unit tests, built with Agility SDK 1.620.2 ``D3D12Core.dll`` and ``SHA256SUMS.txt``.",
             "",
             "<!-- upstream-state: $state -->"
           ) -join "`n"
@@ -340,6 +400,17 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache sccache compiler artifacts
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: suspect-sccache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            suspect-sccache-${{ runner.os }}-
+
       - name: Cache DirectX 12 Agility SDK 1.620.2
         uses: actions/cache@v4
         with:
@@ -362,7 +433,11 @@ jobs:
           SUSPECT_OFFICIAL_TAG: ${{ needs.check.outputs.suspect_official_tag }}
           SUSPECT_VERSION: ${{ needs.check.outputs.suspect_version }}
           SUSPECT_SOURCE_URL: ${{ needs.check.outputs.suspect_official_url }}
+          SUSPECT_SUMS_URL: ${{ needs.check.outputs.suspect_sums_url }}
           SUSPECT_LAUNCHER_URL: ${{ needs.check.outputs.suspect_launcher_url }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_DIR: ${{ runner.temp }}\sccache
+          SCCACHE_CACHE_SIZE: 2G
         run: |
           $ErrorActionPreference = 'Stop'
           $agility = Join-Path $env:RUNNER_TEMP 'agility-1.620.2'
@@ -373,11 +448,21 @@ jobs:
             -OfficialTag $env:SUSPECT_OFFICIAL_TAG `
             -NativeVersion $env:SUSPECT_VERSION `
             -SourceZipUrl $env:SUSPECT_SOURCE_URL `
+            -UpstreamSumsUrl $env:SUSPECT_SUMS_URL `
             -LauncherUrl $env:SUSPECT_LAUNCHER_URL `
             -AgilityDir $agility `
             -WorkDir $work `
             -OutDir $out `
             -PatchSummaryOut $summary
+
+      - name: Show sccache stats and stop server
+        if: always()
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}\sccache
+        run: |
+          $ErrorActionPreference = 'Continue'
+          sccache --show-stats
+          sccache --stop-server
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -417,9 +502,10 @@ jobs:
             "Automated RDNA 3 build of **Suspect Native $env:VERSION** (upstream release ``$env:OFFICIAL_TAG``, source ``$env:SOURCE_NAME``).",
             "",
             "- Official launcher bundled: ``Suspect-Launcher.exe`` (from ``$env:OFFICIAL_TAG``)",
+            "- ``suspect-shader/lib.rs`` (``SWITCHES``): $($patchJson.shader_lib_switches)",
             "- ``suspect-shader/emit/lower.rs`` (``SUSPECT_NATIVE_REZ_DEPTH`` / ``LARP_REZ_DEPTH``): $($patchJson.shader_emit_lower_rez_depth)",
             "- ``suspect-pc/render/pipelines.rs`` (``SUSPECT_NATIVE_PLAIN_RASTER_CABLES`` / ``LARP_PLAIN_RASTER_CABLES``): $($patchJson.native_pipelines_plain_raster_cables)",
-            "- Built with Agility SDK 1.620.2 ``D3D12Core.dll`` and ``SHA256SUMS.txt``.",
+            "- Verified upstream ``SHA256SUMS.txt``, ran post-patch shader unit tests, built with Agility SDK 1.620.2 ``D3D12Core.dll`` and ``SHA256SUMS.txt``.",
             "",
             "<!-- upstream-state: $state -->"
           ) -join "`n"
@@ -441,3 +527,69 @@ jobs:
             gh release create $env:RELEASE_TAG $zip $sums --target $env:GITHUB_SHA --title $title --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
           }
+
+  notify-failure:
+    name: Report Failure / Recovery
+    needs: [check, build-vodka, build-tequila, build-suspect]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      PORTS_INPUT: ${{ inputs.ports || 'all' }}
+      CHECK_RESULT: ${{ needs.check.result }}
+      VODKA_RESULT: ${{ needs.build-vodka.result }}
+      TEQUILA_RESULT: ${{ needs.build-tequila.result }}
+      SUSPECT_RESULT: ${{ needs.build-suspect.result }}
+      HAD_ERRORS: ${{ needs.check.outputs.had_errors || 'false' }}
+      CHECK_ERRORS: ${{ needs.check.outputs.check_errors || '' }}
+    steps:
+      - name: Update failure tracking issue
+        run: |
+          set -euo pipefail
+          TITLE="[Automated] Daily RDNA 3 Build Failure"
+          EXISTING_NUM=$(gh issue list -R "$REPO" --state open --limit 100 --json number,title | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number' | head -n 1)
+
+          FAILED=false
+          for res in "$CHECK_RESULT" "$VODKA_RESULT" "$TEQUILA_RESULT" "$SUSPECT_RESULT"; do
+            if [[ "$res" == "failure" || "$res" == "cancelled" ]]; then
+              FAILED=true
+            fi
+          done
+          if [[ "$HAD_ERRORS" == "true" ]]; then
+            FAILED=true
+          fi
+
+          if [[ "$FAILED" == "true" ]]; then
+            BODY_FILE=$(mktemp)
+            {
+              echo "Run failed or reported degraded upstream checks: $RUN_URL"
+              echo ""
+              echo "| Job | Result |"
+              echo "| --- | --- |"
+              echo "| \`check\` | \`$CHECK_RESULT\` |"
+              echo "| \`build-vodka\` | \`$VODKA_RESULT\` |"
+              echo "| \`build-tequila\` | \`$TEQUILA_RESULT\` |"
+              echo "| \`build-suspect\` | \`$SUSPECT_RESULT\` |"
+              if [[ -n "$CHECK_ERRORS" ]]; then
+                echo ""
+                echo "**Upstream check errors:** $CHECK_ERRORS"
+              fi
+            } > "$BODY_FILE"
+
+            if [[ -n "$EXISTING_NUM" ]]; then
+              gh issue comment "$EXISTING_NUM" -R "$REPO" --body-file "$BODY_FILE"
+            else
+              gh issue create -R "$REPO" --title "$TITLE" --body-file "$BODY_FILE"
+            fi
+          elif [[ "$PORTS_INPUT" == "all" && -n "$EXISTING_NUM" ]]; then
+            gh issue comment "$EXISTING_NUM" -R "$REPO" --body "Recovered in run $RUN_URL — all checks succeeded and builds completed/skipped cleanly."
+            gh issue close "$EXISTING_NUM" -R "$REPO"
+          else
+            echo "No failures detected (ports=$PORTS_INPUT, open_issue=${EXISTING_NUM:-none})."
+          fi

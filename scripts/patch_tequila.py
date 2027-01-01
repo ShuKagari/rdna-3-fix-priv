@@ -2,7 +2,7 @@
 """Apply the two RDNA 3 hang fixes to Tequila idempotently.
 
 1. LARP_REZ_DEPTH: export SV_Depth = SV_Position.z on discarding re-Z pixel shaders
-   plus 0xa565_0efa_ef27_41c6 on native Windows RDNA 3.
+   plus 0xa565_0efa_ef27_41c6 on native Windows RDNA 3 (explicit PCI ID list).
 2. LARP_PLAIN_RASTER_CABLES: disable conservative rasterization on mesh
    0x38ad_582f_523f_d7cf on native Windows RDNA 3 (both native and classic paths).
 """
@@ -55,42 +55,124 @@ def patch_emit_mod(repo: Path) -> tuple[str, bool]:
     mod_text = read_file(mod_path)
     key_text = read_file(key_path) if key_path.is_file() else ""
 
-    has_rdna3_fact = bool(re.search(r"pub\s+rdna3\s*:\s*bool\b", mod_text + "\n" + key_text))
+    status_parts: list[str] = []
 
     if '"LARP_REZ_DEPTH"' in mod_text or '"LARP_REZ_DEPTH"' in key_text:
         print("Tequila emit/mod.rs: LARP_REZ_DEPTH already present; skipping.")
+        switch_applied = False
+    else:
+        target_path = key_path if "pub const LATER_SWITCHES" in key_text else mod_path
+        target_text = key_text if target_path == key_path else mod_text
+
+        match = re.search(
+            r"(pub const LATER_SWITCHES:\s*&\[&str\]\s*=\s*&\[.*?)(^[ \t]*\];)",
+            target_text,
+            re.DOTALL | re.MULTILINE,
+        )
+        if not match:
+            raise RuntimeError(f"Could not locate LATER_SWITCHES in {target_path}")
+
+        block = match.group(1)
+        closing = match.group(2)
+        indent = "        " if closing.startswith("    ") else "    "
+        entry_match = re.search(r'^([ \t]+)"LARP_[^"]+",', block, re.MULTILINE)
+        if entry_match:
+            indent = entry_match.group(1)
+
+        if not block.endswith("\n"):
+            block += "\n"
+        new_text = (
+            target_text[: match.start()]
+            + block
+            + f'{indent}"LARP_REZ_DEPTH",\n'
+            + closing
+            + target_text[match.end() :]
+        )
+        write_file(target_path, new_text)
+        if target_path == mod_path:
+            mod_text = new_text
+        else:
+            key_text = new_text
+        print(f"Tequila {target_path.relative_to(repo)}: added LARP_REZ_DEPTH to LATER_SWITCHES.")
+        switch_applied = True
+        status_parts.append("applied LARP_REZ_DEPTH")
+
+    has_rdna3_fact = bool(re.search(r"pub\s+rdna3\s*:\s*bool\b", mod_text + "\n" + key_text))
+    if not has_rdna3_fact and "pub struct TranslatorFacts" in mod_text:
+        mod_text = replace_once(
+            mod_text,
+            "static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n",
+            "static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n"
+            "static RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n\n"
+            "/// Whether a PCI vendor/device pair is an AMD RDNA 3 (RX 7000) adapter.\n"
+            "pub fn rdna3_device(vendor: u32, device: u32) -> bool {\n"
+            "    vendor == 0x1002 && matches!(device, 0x73f0 | 0x7440..=0x749f)\n"
+            "}\n\n"
+            "/// Whether [`set_host_rx_9000`] selected an RDNA 3 (RX 7000) adapter.\n"
+            "pub fn host_is_rdna3() -> bool {\n"
+            "    RDNA3.load(std::sync::atomic::Ordering::Relaxed)\n"
+            "}\n",
+            "RX_9000 atomic",
+        )
+        mod_text = replace_once(
+            mod_text,
+            "pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {\n"
+            "    let selected = rx_9000_device(vendor, device);\n"
+            "    RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);\n"
+            "    selected\n"
+            "}\n",
+            "pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {\n"
+            "    let selected = rx_9000_device(vendor, device);\n"
+            "    RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);\n"
+            "    RDNA3.store(rdna3_device(vendor, device), std::sync::atomic::Ordering::Relaxed);\n"
+            "    selected\n"
+            "}\n",
+            "set_host_rx_9000",
+        )
+        mod_text = replace_once(
+            mod_text,
+            "        pub rdna2: bool,\n        pub rx9000: bool,\n",
+            "        pub rdna2: bool,\n        pub rdna3: bool,\n        pub rx9000: bool,\n",
+            "TranslatorFacts::rdna3 field",
+        )
+        mod_text = replace_once(
+            mod_text,
+            "            rdna2: super::lower::host_is_rdna2(),\n"
+            "            rx9000: super::host_rx_9000(),\n",
+            "            rdna2: super::lower::host_is_rdna2(),\n"
+            "            rdna3: super::host_is_rdna3(),\n"
+            "            rx9000: super::host_rx_9000(),\n",
+            "translator_facts rdna3 init",
+        )
+        mod_text = replace_once(
+            mod_text,
+            "                rdna2,\n                rx9000,\n",
+            "                rdna2,\n                rdna3,\n                rx9000,\n",
+            "EffectiveSettings::encode destructuring",
+        )
+        mod_text = replace_once(
+            mod_text,
+            "out.extend([amd, wine, rdna2, rx9000, nvidia, blackwell, native_16bit].map(|v| u8::from(*v)));",
+            "out.extend([amd, wine, rdna2, rdna3, rx9000, nvidia, blackwell, native_16bit].map(|v| u8::from(*v)));",
+            "EffectiveSettings::encode array",
+        )
+        mod_text = replace_once(
+            mod_text,
+            "            TranslatorFacts { rdna2: !facts.rdna2, ..facts },\n"
+            "            TranslatorFacts { rx9000: !facts.rx9000, ..facts },\n",
+            "            TranslatorFacts { rdna2: !facts.rdna2, ..facts },\n"
+            "            TranslatorFacts { rdna3: !facts.rdna3, ..facts },\n"
+            "            TranslatorFacts { rx9000: !facts.rx9000, ..facts },\n",
+            "TranslatorFacts key test mutation",
+        )
+        write_file(mod_path, mod_text)
+        has_rdna3_fact = True
+        print("Tequila crates/larp-shader/src/emit/mod.rs: added explicit RDNA 3 PCI ID tracking (TranslatorFacts::rdna3).")
+        status_parts.append("applied rdna3")
+
+    if not status_parts:
         return "skipped (already upstream)", has_rdna3_fact
-
-    target_path = key_path if "pub const LATER_SWITCHES" in key_text else mod_path
-    target_text = key_text if target_path == key_path else mod_text
-
-    match = re.search(
-        r"(pub const LATER_SWITCHES:\s*&\[&str\]\s*=\s*&\[.*?)(^[ \t]*\];)",
-        target_text,
-        re.DOTALL | re.MULTILINE,
-    )
-    if not match:
-        raise RuntimeError(f"Could not locate LATER_SWITCHES in {target_path}")
-
-    block = match.group(1)
-    closing = match.group(2)
-    indent = "        " if closing.startswith("    ") else "    "
-    entry_match = re.search(r'^([ \t]+)"LARP_[^"]+",', block, re.MULTILINE)
-    if entry_match:
-        indent = entry_match.group(1)
-
-    if not block.endswith("\n"):
-        block += "\n"
-    new_text = (
-        target_text[: match.start()]
-        + block
-        + f'{indent}"LARP_REZ_DEPTH",\n'
-        + closing
-        + target_text[match.end() :]
-    )
-    write_file(target_path, new_text)
-    print(f"Tequila {target_path.relative_to(repo)}: added LARP_REZ_DEPTH to LATER_SWITCHES.")
-    return "applied", has_rdna3_fact
+    return "applied" if switch_applied and len(status_parts) == 1 else ", ".join(status_parts), has_rdna3_fact
 
 
 def patch_emit_lower(repo: Path, has_rdna3_fact: bool) -> str:
@@ -249,6 +331,56 @@ pub(super) fn rez_depth(io: &StageIo, outputs: &[SigElement], hash: u64) -> bool
         "Lower::export end",
     )
 
+    unit_test = """
+#[cfg(test)]
+mod rez_depth_patch_tests {
+    #[test]
+    fn only_killing_color_programs_with_re_z_export_their_own_depth() {
+        let output = |kind| super::SigElement {
+            name: "x".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let asks = |db_shader_control, kinds: &[u8]| {
+            let io = super::StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control,
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            };
+            super::rez_depth(&io, &kinds.iter().map(|&k| output(k)).collect::<Vec<_>>(), 0)
+        };
+        assert!(asks(0x70, &[16])); // EARLY_Z_THEN_RE_Z, kills
+        assert!(asks(0x60, &[16])); // RE_Z, kills
+        assert!(!asks(0x50, &[16])); // EARLY_Z_THEN_LATE_Z
+        assert!(!asks(0x30, &[16])); // no kill
+        assert!(!asks(0x1070, &[16])); // DEPTH_BEFORE_SHADER
+        assert!(!asks(0x71, &[16, 17])); // depth output already
+        assert!(!asks(0x70, &[16, 14])); // coverage mask
+        assert!(!asks(0x70, &[])); // no color
+        assert!(!super::rez_depth(&super::StageIo::None, &[output(16)], super::OWN_DEPTH[0]));
+        let io = |db_shader_control| super::StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        assert!(super::rez_depth(&io(0x50), &[output(16)], super::OWN_DEPTH[0]));
+        assert!(!super::rez_depth(&io(0x10), &[output(16)], super::OWN_DEPTH[0]));
+    }
+}
+"""
+    text = text.rstrip("\n") + "\n" + unit_test
+
     write_file(path, text)
     print("Tequila crates/larp-shader/src/emit/lower.rs: applied LARP_REZ_DEPTH / export_own_depth.")
     return "applied"
@@ -280,7 +412,6 @@ def patch_native_pipelines(repo: Path) -> str:
         "keep_told state_of caller",
     )
 
-    # Add helper and update state_of signature and body.
     old_state_of = (
         "    /// The engine's state as the card takes it. `listed`: without the depth bias.\n"
         "    fn state_of(&self, g: &Graphics, quad: bool, listed: bool) -> Graphics {\n"
@@ -497,6 +628,7 @@ def verify(repo: Path) -> None:
     host_rs = read_file(repo / "crates/larp-gpu/src/pipeline/host.rs")
 
     assert "LARP_REZ_DEPTH" in (mod_rs + key_rs), "Missing LARP_REZ_DEPTH in emit/mod.rs or key.rs"
+    assert re.search(r"pub\s+rdna3\s*:\s*bool\b", mod_rs + key_rs), "Missing TranslatorFacts::rdna3"
     for tok in ("LARP_REZ_DEPTH", "0xa565_0efa_ef27_41c6", "export_own_depth"):
         assert tok in lower_rs, f"Missing {tok} in emit/lower.rs"
     for tok in ("plain_raster_cables", "0x38ad_582f_523f_d7cf"):

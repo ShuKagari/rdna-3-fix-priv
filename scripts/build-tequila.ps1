@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory = $true)] [string]$AgilityDir,
     [Parameter(Mandatory = $true)] [string]$WorkDir,
     [Parameter(Mandatory = $true)] [string]$OutDir,
-    [Parameter(Mandatory = $true)] [string]$PatchSummaryOut
+    [Parameter(Mandatory = $true)] [string]$PatchSummaryOut,
+    [string]$UpstreamSumsUrl = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,6 +84,27 @@ function Download-WithRetry([string]$Uri, [string]$OutFile) {
     }
 }
 
+function Assert-UpstreamSha256([string]$SumsFile, [string]$AssetName, [string]$LocalFile) {
+    $expected = $null
+    foreach ($line in Get-Content -LiteralPath $SumsFile) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+            $name = $Matches[2].Trim()
+            if ($name -eq $AssetName -or ($name -replace '\\', '/').EndsWith('/' + $AssetName)) {
+                $expected = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if (-not $expected) {
+        throw "Could not find SHA-256 entry for '$AssetName' in '$SumsFile'."
+    }
+    $actual = (Get-FileHash -LiteralPath $LocalFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "SHA-256 mismatch for '$AssetName': expected $expected, got $actual."
+    }
+    Write-Host "Verified upstream SHA-256 for $AssetName ($actual)."
+}
+
 function Get-EmbeddedBuildId([string]$ExePath, [string]$Prefix) {
     $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($ExePath))
     $m = [regex]::Match($text, [regex]::Escape($Prefix) + '([0-9A-Za-z._-]+);')
@@ -129,6 +151,7 @@ New-Item -ItemType Directory -Force -Path $WorkDir, $OutDir | Out-Null
 
 $repoDir = Join-Path $WorkDir 'tequila'
 $officialZip = Join-Path $WorkDir 'official-tequila.zip'
+$upstreamSums = Join-Path $WorkDir 'upstream-SHA256SUMS.txt'
 $payload = Join-Path $WorkDir 'payload'
 
 if (Test-Path -LiteralPath $repoDir) { Remove-Item -LiteralPath $repoDir -Recurse -Force }
@@ -153,8 +176,23 @@ if ($head -ne $Commit) {
 Write-Host "Applying RDNA 3 patches to Tequila..."
 Invoke-Native $repoDir @{} { python (Join-Path $scriptsDir 'patch_tequila.py') $repoDir --summary-out $PatchSummaryOut }
 
+Write-Host "Ensuring Rust toolchain from rust-toolchain.toml..."
+Invoke-Native $repoDir @{} { rustup show active-toolchain }
+
+Write-Host "Running fast post-patch larp-shader unit tests..."
+$lowerText = Get-Content -Raw -LiteralPath (Join-Path $repoDir 'crates\larp-shader\src\emit\lower.rs')
+if ($lowerText -match 'mod\s+rez_depth_patch_tests\b') {
+    Invoke-Native $repoDir @{} { cargo test --locked -p larp-shader --lib rez_depth_patch_tests }
+}
+Invoke-Native $repoDir @{} { cargo test --locked -p larp-shader --lib emit::key::tests }
+
 Write-Host "Downloading official release package ($OfficialZipUrl)..."
 Download-WithRetry $OfficialZipUrl $officialZip
+if ($UpstreamSumsUrl) {
+    Write-Host "Verifying official zip against upstream SHA256SUMS.txt..."
+    Download-WithRetry $UpstreamSumsUrl $upstreamSums
+    Assert-UpstreamSha256 $upstreamSums 'tequila-win64.zip' $officialZip
+}
 Expand-Archive -LiteralPath $officialZip -DestinationPath $payload -Force
 
 $launcherFound = Get-ChildItem -LiteralPath $payload -Recurse -Filter 'tequila-launcher.exe' -File | Select-Object -First 1
@@ -222,9 +260,6 @@ if (Test-Path -LiteralPath $packedList -PathType Leaf) {
 
 $dxc = Find-Dxc
 Write-Host "Using DXC: $dxc"
-
-Write-Host "Ensuring Rust toolchain from rust-toolchain.toml..."
-Invoke-Native $repoDir @{} { rustup show active-toolchain }
 
 $plainPaths = @{
     CC_SHELL_ESCAPED_FLAGS = '1'

@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory = $true)] [string]$Version,
     [Parameter(Mandatory = $true)] [string]$WorkDir,
     [Parameter(Mandatory = $true)] [string]$OutDir,
-    [Parameter(Mandatory = $true)] [string]$PatchSummaryOut
+    [Parameter(Mandatory = $true)] [string]$PatchSummaryOut,
+    [string]$UpstreamSumsUrl = '',
+    [string]$FfxDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,6 +85,27 @@ function Download-WithRetry([string]$Uri, [string]$OutFile) {
     }
 }
 
+function Assert-UpstreamSha256([string]$SumsFile, [string]$AssetName, [string]$LocalFile) {
+    $expected = $null
+    foreach ($line in Get-Content -LiteralPath $SumsFile) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+            $name = $Matches[2].Trim()
+            if ($name -eq $AssetName -or ($name -replace '\\', '/').EndsWith('/' + $AssetName)) {
+                $expected = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if (-not $expected) {
+        throw "Could not find SHA-256 entry for '$AssetName' in '$SumsFile'."
+    }
+    $actual = (Get-FileHash -LiteralPath $LocalFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "SHA-256 mismatch for '$AssetName': expected $expected, got $actual."
+    }
+    Write-Host "Verified upstream SHA-256 for $AssetName ($actual)."
+}
+
 function Get-EmbeddedBuildId([string]$ExePath, [string]$Prefix) {
     $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($ExePath))
     $m = [regex]::Match($text, [regex]::Escape($Prefix) + '([0-9A-Za-z._-]+);')
@@ -128,6 +151,7 @@ New-Item -ItemType Directory -Force -Path $WorkDir, $OutDir | Out-Null
 
 $repoDir = Join-Path $WorkDir 'vodka-continued'
 $officialZip = Join-Path $WorkDir 'official-vodka.zip'
+$upstreamSums = Join-Path $WorkDir 'upstream-SHA256SUMS.txt'
 $payload = Join-Path $WorkDir 'payload'
 
 if (Test-Path -LiteralPath $repoDir) { Remove-Item -LiteralPath $repoDir -Recurse -Force }
@@ -147,8 +171,24 @@ if ($head -ne $Commit) {
 Write-Host "Applying Vodka Continued PR #798 and PR #799 (skipping any already upstream)..."
 Invoke-Native $repoDir @{} { python (Join-Path $scriptsDir 'patch_vodka.py') $repoDir --summary-out $PatchSummaryOut }
 
+Write-Host "Ensuring Rust toolchain from rust-toolchain.toml..."
+Invoke-Native $repoDir @{} { rustup show active-toolchain }
+
+Write-Host "Running fast post-patch larp-shader unit tests..."
+$lowerText = Get-Content -Raw -LiteralPath (Join-Path $repoDir 'crates\larp-shader\src\emit\lower.rs')
+if ($lowerText -match 'fn\s+(only_killing_color_programs_with_re_z_export_their_own_depth)\s*\(') {
+    Invoke-Native $repoDir @{} { cargo test --locked -p larp-shader --lib only_killing_color_programs_with_re_z_export_their_own_depth }
+} else {
+    Invoke-Native $repoDir @{} { cargo test --locked -p larp-shader --lib }
+}
+
 Write-Host "Downloading official release package ($OfficialZipUrl)..."
 Download-WithRetry $OfficialZipUrl $officialZip
+if ($UpstreamSumsUrl) {
+    Write-Host "Verifying official zip against upstream SHA256SUMS.txt..."
+    Download-WithRetry $UpstreamSumsUrl $upstreamSums
+    Assert-UpstreamSha256 $upstreamSums 'vodka-continued-win64.zip' $officialZip
+}
 Expand-Archive -LiteralPath $officialZip -DestinationPath $payload -Force
 
 # Handle zips that wrap contents in a single top-level directory.
@@ -198,13 +238,6 @@ if ($reuseShaders) {
 $dxc = Find-Dxc
 Write-Host "Using DXC: $dxc"
 
-Write-Host "Running Vodka Continued scripts/fetch-ffx.ps1..."
-Invoke-Native $repoDir @{} { pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoDir 'scripts\fetch-ffx.ps1') }
-
-Write-Host "Ensuring Rust toolchain from rust-toolchain.toml..."
-Invoke-Native $repoDir @{} { rustup show active-toolchain }
-
-Write-Host "Building vodka.exe (release, fat LTO, cgu=1)..."
 $runtimeEnv = @{
     DXC = $dxc
     RUSTFLAGS = $null
@@ -213,6 +246,28 @@ $runtimeEnv = @{
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
     VODKA_BUILD_ID = $buildId
 }
+
+if ($FfxDir) {
+    $FfxDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FfxDir)
+    $buildRs = Get-Content -Raw -LiteralPath (Join-Path $repoDir 'crates\larp-gpu\build.rs')
+    $ffxFiles = [regex]::Matches($buildRs, '// sha256: [0-9a-f]{64}\s*\(\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+    $missing = @($ffxFiles | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $FfxDir ($_ -replace '/', '\')) -PathType Leaf)
+    })
+    if ($ffxFiles.Count -eq 0 -or $missing.Count -gt 0) {
+        Write-Host "Fetching FidelityFX SDK v2.4.0 files into $FfxDir ($($missing.Count) missing)..."
+        New-Item -ItemType Directory -Force -Path $FfxDir | Out-Null
+        Invoke-Native $repoDir @{} { pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoDir 'scripts\fetch-ffx.ps1') -Dest $FfxDir }
+    } else {
+        Write-Host "All $($ffxFiles.Count) FidelityFX SDK v2.4.0 files already cached in $FfxDir."
+    }
+    $runtimeEnv['LARP_FFX_DIR'] = $FfxDir
+} else {
+    Write-Host "Running Vodka Continued scripts/fetch-ffx.ps1..."
+    Invoke-Native $repoDir @{} { pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoDir 'scripts\fetch-ffx.ps1') }
+}
+
+Write-Host "Building vodka.exe (release, fat LTO, cgu=1)..."
 Invoke-Native $repoDir $runtimeEnv { cargo build --release --locked -p larp --target $targetTriple }
 
 $builtExe = Join-Path $repoDir "target\$targetTriple\release\vodka.exe"
