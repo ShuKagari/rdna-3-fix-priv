@@ -42,6 +42,16 @@ Daily GitHub Actions workflow that checks upstream updates for three ports, appl
 - **Tequila**: downloads and SHA-256-verifies DirectX 12 Agility SDK `1.620.2` (`D3D12Core.dll` + `LICENSE.txt`), preserves the official launcher's `TEQUILA-BUILD-ID`, builds `native/` sequentially, then builds `tequila.exe` with `--features native-pack`, and bundles `tequila-launcher.exe`.
 - **Suspect Native**: downloads and SHA-256-verifies DirectX 12 Agility SDK `1.620.2` (`D3D12Core.dll` + `microsoft-d3d12-license.txt`), builds `native/` sequentially, then builds `suspect-native.exe` embedding the native parts and `D3D12Core.dll`, packaged alongside the matching official `Suspect-Launcher.exe`.
 
+## Vodka Continued: Verifying the Patch & Refreshing Shaders
+
+1. Confirm **Settings → Launcher → Folders → VODKA core** points to the patched `vodka-continued.exe`. Because the patched binary intentionally keeps the official `VODKA-BUILD-ID`, extracting to a new folder can silently leave the launcher pointing at an older stock `vodka-continued.exe`.
+2. Manually run **Prepare shaders only** once after updating and confirm the summary reports `newly translated > 0`. The launcher's `"Shaders ready"` indicator is cached per app version/driver/path and does not detect binary or env-var changes within the same release.
+3. Check `launcher.log` for:
+   - `host device: vendor policy` showing `family=Rdna3` and `quirks=...,plain-raster-cables,rez-depth`
+   - `cables: drawn without conservative rasterization`
+
+`scripts/patch_vodka.py` falls back to fetching the git merge-commit diff whenever Forgejo's `pulls/<N>.diff` returns an empty response after a PR merges into `next-release` ahead of `main`. It also idempotently broadens `GpuFamily::Rdna3` in `crates/larp-gpu/src/vendor.rs` to cover Navi 31/32/33 (`0x7440..=0x749F`, `0x73F0`) and RDNA 3/3.5 APUs (`0x15BF`, `0x15C8`, `0x1900`, `0x150E`, `0x1586`, `0x1114`).
+
 ## Upstream Update Tracking
 
 The workflow runs daily at **06:00 UTC** via `.github/workflows/daily-rdna3-builds.yml`.
@@ -60,7 +70,7 @@ Available inputs:
 ## Scripts
 
 - `scripts/check_upstream.py` — upstream commit/PR/release detection, fault isolation, step summary, and GitHub Release state comparison
-- `scripts/patch_vodka.py` — idempotent PR `#798` / `#799` patcher for Vodka Continued
+- `scripts/patch_vodka.py` — idempotent PR `#798` / `#799` patcher for Vodka Continued (with git merge-commit diff fallback, broadened `GpuFamily::Rdna3` PCI IDs, and startup quirk logging)
 - `scripts/patch_tequila.py` — idempotent RDNA 3 patcher for Tequila (explicit `rdna3` PCI IDs + unit tests)
 - `scripts/patch_suspect.py` — idempotent RDNA 3 patcher for Suspect Native (`SWITCHES` + unit tests)
 - `scripts/get-agility-sdk.ps1` — downloads and verifies DirectX 12 Agility SDK `1.620.2`

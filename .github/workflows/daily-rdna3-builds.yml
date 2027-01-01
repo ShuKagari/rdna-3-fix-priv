@@ -222,7 +222,12 @@ jobs:
             "- Official launcher bundled: ``vodka-continued-launcher.exe`` (from ``$env:OFFICIAL_TAG``)",
             "- PR #798 (``LARP_REZ_DEPTH``, ``$env:PR798_SHA``): $($patchJson.pr_798_rez_depth)",
             "- PR #799 (``LARP_PLAIN_RASTER_CABLES``, ``$env:PR799_SHA``): $($patchJson.pr_799_plain_raster_cables)",
+            "- RDNA 3 PCI ID coverage & startup quirk logging (``vendor.rs``): $($patchJson.vendor_rdna3_ids_and_logging)",
             "- Verified upstream ``SHA256SUMS.txt``, ran post-patch shader unit tests, built with ``scripts/fetch-ffx.ps1`` and ``SHA256SUMS.txt``.",
+            "",
+            "### Install & Shader Refresh Note",
+            "- Confirm **Settings → Launcher → Folders → VODKA core** points to this folder's ``vodka-continued.exe`` (both stock and patched share the same ``VODKA-BUILD-ID``, so extracting to a new folder keeps pointing at an older stock exe without warning).",
+            "- Manually click **Prepare shaders only** once after updating (the launcher's ``Shaders ready`` indicator does not detect binary or env-var changes within the same version).",
             "",
             "<!-- upstream-state: $state -->"
           ) -join "`n"
