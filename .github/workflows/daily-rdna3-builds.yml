@@ -250,6 +250,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
           }
 
+          $oldTags = @(gh release list --limit 100 --json tagName | ConvertFrom-Json | Where-Object {
+            $_.tagName.StartsWith('vodka-continued-') -and $_.tagName -ne $env:RELEASE_TAG
+          } | ForEach-Object { $_.tagName })
+          foreach ($old in $oldTags) {
+            Write-Host "Pruning superseded release: $old"
+            gh release delete $old --yes --cleanup-tag
+          }
+
   build-tequila:
     name: Build Tequila
     needs: check
@@ -388,6 +396,14 @@ jobs:
           } else {
             gh release create $env:RELEASE_TAG $zip $sums --target $env:GITHUB_SHA --title $title --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+          $oldTags = @(gh release list --limit 100 --json tagName | ConvertFrom-Json | Where-Object {
+            $_.tagName.StartsWith('tequila-') -and $_.tagName -ne $env:RELEASE_TAG
+          } | ForEach-Object { $_.tagName })
+          foreach ($old in $oldTags) {
+            Write-Host "Pruning superseded release: $old"
+            gh release delete $old --yes --cleanup-tag
           }
 
   build-suspect:
@@ -531,6 +547,14 @@ jobs:
           } else {
             gh release create $env:RELEASE_TAG $zip $sums --target $env:GITHUB_SHA --title $title --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+
+          $oldTags = @(gh release list --limit 100 --json tagName | ConvertFrom-Json | Where-Object {
+            $_.tagName.StartsWith('suspect-native-') -and $_.tagName -ne $env:RELEASE_TAG
+          } | ForEach-Object { $_.tagName })
+          foreach ($old in $oldTags) {
+            Write-Host "Pruning superseded release: $old"
+            gh release delete $old --yes --cleanup-tag
           }
 
   notify-failure:

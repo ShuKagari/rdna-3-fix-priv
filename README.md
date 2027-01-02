@@ -34,6 +34,7 @@ Daily GitHub Actions workflow that checks upstream updates for three ports, appl
 - **Upstream integrity verification**: downloaded official release archives and `Suspect-Launcher.exe` are checked against upstream `SHA256SUMS.txt` before repackaging.
 - **Fast post-patch shader unit tests**: each build runs focused `larp-shader` / `suspect-shader` unit tests right after patching, before the long fat-LTO release build.
 - **Path remapping**: all three builds apply `--remap-path-prefix` (and `/d1trimfile` where applicable) so runner paths are stripped from panic messages.
+- **Automated release pruning**: after publishing a new release for a port, superseded releases and tags with the same port prefix (`vodka-continued-*`, `tequila-*`, `suspect-native-*`) are automatically deleted.
 - **Automated failure alerts**: `notify-failure` opens/updates an `[Automated] Daily RDNA 3 Build Failure` GitHub Issue on any failure or degraded upstream check, and closes it automatically once a full run recovers.
 
 ## SDK & Launcher Handling
